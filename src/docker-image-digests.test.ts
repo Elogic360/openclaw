@@ -8,54 +8,84 @@ const repoRoot = resolve(fileURLToPath(new URL(".", import.meta.url)), "..");
 
 const DIGEST_PINNED_DOCKERFILES = [
   "Dockerfile",
-  "Dockerfile.sandbox",
-  "Dockerfile.sandbox-browser",
+  "scripts/docker/sandbox/Dockerfile",
+  "scripts/docker/sandbox/Dockerfile.browser",
   "scripts/docker/cleanup-smoke/Dockerfile",
   "scripts/docker/install-sh-e2e/Dockerfile",
   "scripts/docker/install-sh-nonroot/Dockerfile",
   "scripts/docker/install-sh-smoke/Dockerfile",
   "scripts/e2e/Dockerfile",
-  "scripts/e2e/Dockerfile.qr-import",
+  "scripts/e2e/plugin-binding-command-escape.Dockerfile",
 ] as const;
 
-type DependabotDockerGroup = {
-  patterns?: string[];
-};
-
-type DependabotUpdate = {
-  "package-ecosystem"?: string;
-  directory?: string;
-  schedule?: { interval?: string };
-  groups?: Record<string, DependabotDockerGroup>;
-};
-
-type DependabotConfig = {
-  updates?: DependabotUpdate[];
-};
+function digestReferences(dockerfile: string): string[] {
+  const lines = dockerfile.split(/\r?\n/).map((line) => line.trim());
+  const argDefaults = new Map<string, string>();
+  for (const line of lines) {
+    const match = line.match(/^ARG\s+([A-Z0-9_]+)=(.+)$/);
+    if (match?.[1] && match[2]) {
+      argDefaults.set(match[1], match[2].replace(/^["']|["']$/g, ""));
+    }
+  }
+  const fromLines = lines.filter((line) => line.startsWith("FROM "));
+  expect(fromLines.length, "Dockerfile should define a FROM line").toBeGreaterThan(0);
+  const stages = new Set<string>();
+  return fromLines.flatMap((line) => {
+    const match = line.match(/^FROM\s+(\S+?)(?:\s+AS\s+(\S+))?$/);
+    const image = match?.[1] ?? line;
+    const arg = image.match(/^\$(?:\{([A-Z0-9_]+)\}|([A-Z0-9_]+))$/);
+    const resolved = arg ? (argDefaults.get(arg[1] ?? arg[2] ?? "") ?? image) : image;
+    const external = resolved !== "scratch" && !stages.has(resolved);
+    if (match?.[2]) {
+      stages.add(match[2]);
+    }
+    return external ? [resolved] : [];
+  });
+}
 
 describe("docker base image pinning", () => {
-  it("pins selected Dockerfile FROM lines to immutable sha256 digests", async () => {
+  it("pins every external FROM image to an immutable sha256 digest", async () => {
     for (const dockerfilePath of DIGEST_PINNED_DOCKERFILES) {
       const dockerfile = await readFile(resolve(repoRoot, dockerfilePath), "utf8");
-      const fromLine = dockerfile
-        .split(/\r?\n/)
-        .find((line) => line.trimStart().startsWith("FROM "));
-      expect(fromLine, `${dockerfilePath} should define a FROM line`).toBeDefined();
-      expect(fromLine, `${dockerfilePath} FROM must be digest-pinned`).toMatch(
-        /^FROM\s+\S+@sha256:[a-f0-9]{64}(?:\s+AS\s+\S+)?$/,
-      );
+      for (const imageRef of digestReferences(dockerfile)) {
+        expect(imageRef, `${dockerfilePath} FROM ${imageRef} must be digest-pinned`).toMatch(
+          /^\S+@sha256:[a-f0-9]{64}$/,
+        );
+      }
     }
+  });
+
+  it("excludes only scratch and previously declared stages from digest checks", () => {
+    const pinned = "node:24@sha256:" + "a".repeat(64);
+    expect(
+      digestReferences(
+        [
+          "ARG BASE=" + pinned,
+          "ARG SELECTED=runtime",
+          "ARG EXTERNAL=node:latest",
+          "FROM ${BASE} AS build",
+          "FROM build AS runtime",
+          "FROM ${SELECTED} AS selected",
+          "FROM ${EXTERNAL} AS external",
+          "FROM external AS reused",
+          "FROM busybox:latest",
+          "FROM future",
+          "FROM build AS future",
+          "FROM scratch",
+        ].join("\n"),
+      ),
+    ).toEqual([pinned, "node:latest", "busybox:latest", "future"]);
   });
 
   it("keeps Dependabot Docker updates enabled for root Dockerfiles", async () => {
     const raw = await readFile(resolve(repoRoot, ".github/dependabot.yml"), "utf8");
-    const config = parse(raw) as DependabotConfig;
+    const config: { updates?: { "package-ecosystem"?: string; directory?: string }[] } = parse(raw);
     const dockerUpdate = config.updates?.find(
       (update) => update["package-ecosystem"] === "docker" && update.directory === "/",
     );
-
-    expect(dockerUpdate).toBeDefined();
-    expect(dockerUpdate?.schedule?.interval).toBe("weekly");
-    expect(dockerUpdate?.groups?.["docker-images"]?.patterns).toContain("*");
+    expect(dockerUpdate).toMatchObject({
+      schedule: { interval: "weekly" },
+      groups: { "docker-images": { patterns: expect.arrayContaining(["*"]) } },
+    });
   });
 });

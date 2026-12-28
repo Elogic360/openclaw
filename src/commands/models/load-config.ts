@@ -1,22 +1,29 @@
-import { resolveCommandSecretRefsViaGateway } from "../../cli/command-secret-gateway.js";
-import { getModelsCommandSecretTargetIds } from "../../cli/command-secret-targets.js";
-import { loadConfig, type OpenClawConfig } from "../../config/config.js";
+import { resolveCommandConfigWithSecrets } from "../../cli/command-config-resolution.js";
+import { getModelsCommandSecretTargetIds } from "../../cli/model-secret-targets.js";
+import {
+  captureRuntimeConfigAsyncReader,
+  getRuntimeConfigSourceSnapshot,
+  setRuntimeConfigSnapshot,
+  type OpenClawConfig,
+} from "../../config/config.js";
 import type { RuntimeEnv } from "../../runtime.js";
 
 export async function loadModelsConfig(params: {
   commandName: string;
   runtime?: RuntimeEnv;
+  skipPluginValidation?: boolean;
 }): Promise<OpenClawConfig> {
-  const loadedRaw = loadConfig();
-  const { resolvedConfig, diagnostics } = await resolveCommandSecretRefsViaGateway({
-    config: loadedRaw,
+  const runtimeConfig = await captureRuntimeConfigAsyncReader(
+    params.skipPluginValidation ? { skipPluginValidation: true } : undefined,
+  )();
+  const pinnedSourceConfig = getRuntimeConfigSourceSnapshot();
+  const sourceConfig = pinnedSourceConfig ?? runtimeConfig;
+  const { resolvedConfig } = await resolveCommandConfigWithSecrets({
+    config: runtimeConfig,
     commandName: params.commandName,
     targetIds: getModelsCommandSecretTargetIds(),
+    runtime: params.runtime,
   });
-  if (params.runtime) {
-    for (const entry of diagnostics) {
-      params.runtime.log(`[secrets] ${entry}`);
-    }
-  }
+  setRuntimeConfigSnapshot(resolvedConfig, sourceConfig);
   return resolvedConfig;
 }

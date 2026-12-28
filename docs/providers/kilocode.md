@@ -1,64 +1,50 @@
 ---
 summary: "Use Kilo Gateway's unified API to access many models in OpenClaw"
+title: "Kilo Gateway"
 read_when:
   - You want a single API key for many LLMs
   - You want to run models via Kilo Gateway in OpenClaw
 ---
 
-# Kilo Gateway
+Kilo Gateway routes requests to many models behind a single OpenAI-compatible
+endpoint and API key. Follow
+[OpenAI-compatible providers](/providers/openai-compatible) for install, auth,
+and config; Kilo-specific values are below. Create an API key at
+[app.kilo.ai](https://app.kilo.ai).
 
-Kilo Gateway provides a **unified API** that routes requests to many models behind a single
-endpoint and API key. It is OpenAI-compatible, so most OpenAI SDKs work by switching the base URL.
+| Property        | Value                              |
+| --------------- | ---------------------------------- |
+| Provider id     | `kilocode` (alias: `kilo`)         |
+| Package         | `@openclaw/kilocode-provider`      |
+| Auth env var    | `KILOCODE_API_KEY`                 |
+| Onboarding flag | `--auth-choice kilocode-api-key`   |
+| Direct CLI flag | `--kilocode-api-key <key>`         |
+| API             | OpenAI-compatible                  |
+| Base URL        | `https://api.kilo.ai/api/gateway/` |
+| Default model   | `kilocode/kilo-auto/balanced`      |
 
-## Getting an API key
+With `models.mode: "replace"`, onboarding writes the built-in catalog to your
+config, because that mode skips discovery.
 
-1. Go to [app.kilo.ai](https://app.kilo.ai)
-2. Sign in or create an account
-3. Navigate to API Keys and generate a new key
+## Models
 
-## CLI setup
+`kilocode/kilo-auto/balanced` is Kilo Gateway's balanced smart-routing tier. Kilo
+Gateway decides which upstream model serves each request.
 
-```bash
-openclaw onboard --kilocode-api-key <key>
-```
+At startup OpenClaw lists the models from Kilo Gateway. Use any of them as
+`kilocode/<upstream-id>`, for example `kilocode/anthropic/claude-sonnet-4` or
+`kilocode/openai/gpt-5.5`. Run `/models kilocode` to see the list.
 
-Or set the environment variable:
+If the list is unavailable, check that your key is valid and your Kilo account
+has the models enabled.
 
-```bash
-export KILOCODE_API_KEY="<your-kilocode-api-key>" # pragma: allowlist secret
-```
+## Request behavior
 
-## Config snippet
+Requests send an `X-KILOCODE-FEATURE` header (default `openclaw`). Override it
+with the `KILOCODE_FEATURE` env var.
 
-```json5
-{
-  env: { KILOCODE_API_KEY: "<your-kilocode-api-key>" }, // pragma: allowlist secret
-  agents: {
-    defaults: {
-      model: { primary: "kilocode/anthropic/claude-opus-4.6" },
-    },
-  },
-}
-```
-
-## Surfaced model refs
-
-The built-in Kilo Gateway catalog currently surfaces these model refs:
-
-- `kilocode/anthropic/claude-opus-4.6` (default)
-- `kilocode/z-ai/glm-5:free`
-- `kilocode/minimax/minimax-m2.5:free`
-- `kilocode/anthropic/claude-sonnet-4.5`
-- `kilocode/openai/gpt-5.2`
-- `kilocode/google/gemini-3-pro-preview`
-- `kilocode/google/gemini-3-flash-preview`
-- `kilocode/x-ai/grok-code-fast-1`
-- `kilocode/moonshotai/kimi-k2.5`
-
-## Notes
-
-- Model refs are `kilocode/<provider>/<model>` (e.g., `kilocode/anthropic/claude-opus-4.6`).
-- Default model: `kilocode/anthropic/claude-opus-4.6`
-- Base URL: `https://api.kilo.ai/api/gateway/`
-- For more model/provider options, see [/concepts/model-providers](/concepts/model-providers).
-- Kilo Gateway uses a Bearer token with your API key under the hood.
+<Warning>
+`kilocode/kilo-auto/balanced` and `x-ai/*` refs do not receive your reasoning
+effort. Use a concrete model ref such as `kilocode/anthropic/claude-sonnet-4`
+if you need reasoning control.
+</Warning>

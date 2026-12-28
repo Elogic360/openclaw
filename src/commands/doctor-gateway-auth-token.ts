@@ -1,54 +1,99 @@
-import type { OpenClawConfig } from "../config/config.js";
-import { resolveSecretInputRef } from "../config/types.secrets.js";
-export { shouldRequireGatewayTokenForInstall } from "../gateway/auth-install-policy.js";
-import { secretRefKey } from "../secrets/ref-contract.js";
-import { resolveSecretRefValues } from "../secrets/resolve.js";
+import type { OpenClawConfig } from "../config/types.openclaw.js";
+import { resolveSecretInputRef, type SecretRef } from "../config/types.secrets.js";
+import { resolveGatewayAuthToken } from "../gateway/auth-token-resolution.js";
+import { ignoreMissingPath } from "../infra/errno.js";
+import { resolveDefaultSecretProviderAlias } from "../secrets/ref-contract.js";
 
-function readGatewayTokenEnv(env: NodeJS.ProcessEnv): string | undefined {
-  const value = env.OPENCLAW_GATEWAY_TOKEN ?? env.CLAWDBOT_GATEWAY_TOKEN;
-  const trimmed = value?.trim();
-  return trimmed || undefined;
+export async function preserveGatewayAuthTokenForService(params: {
+  cfg: OpenClawConfig;
+  env: NodeJS.ProcessEnv;
+  token: string;
+  assertCurrent?: () => void;
+}): Promise<{ ref: SecretRef; reused: boolean; backupPath?: string }> {
+  const { listSecretStoreEntries, readSecretStoreValue, writeSecretStoreEntryForConfigRef } =
+    await import("../secrets/store/secret-store.js");
+  const database = { env: params.env };
+  const scope = { kind: "team" as const };
+  const provider = resolveDefaultSecretProviderAlias(params.cfg, "store", {
+    preferFirstProviderForSource: true,
+  });
+  for (const entry of await listSecretStoreEntries({
+    scope,
+    database,
+    assertCurrent: params.assertCurrent,
+  })) {
+    const stored = await readSecretStoreValue({
+      scope,
+      database,
+      name: entry.name,
+      assertCurrent: params.assertCurrent,
+    });
+    params.assertCurrent?.();
+    if (!stored.ok) {
+      if (stored.error.code === "SECRET_STORE_NOT_FOUND") {
+        continue;
+      }
+      throw new Error(stored.error.message);
+    }
+    if (stored.value === params.token) {
+      return { ref: { source: "store", provider, id: entry.name }, reused: true };
+    }
+  }
+  const { stat } = await import("node:fs/promises");
+  const { randomUUID } = await import("node:crypto");
+  const { resolveOpenClawStateSqlitePath } = await import("../state/openclaw-state-db.paths.js");
+  const databasePath = resolveOpenClawStateSqlitePath(params.env);
+  const existing = await stat(databasePath).catch(ignoreMissingPath);
+  let backupPath: string | undefined;
+  if (existing) {
+    const { createVerifiedSqliteSnapshot } = await import("../infra/sqlite-snapshot.js");
+    params.assertCurrent?.();
+    ({ path: backupPath } = await createVerifiedSqliteSnapshot({
+      sourcePath: databasePath,
+      targetPath: `${databasePath}.doctor-gateway-token.${randomUUID()}.bak`,
+      preserveRowIds: true,
+    }));
+  }
+  const id = await writeSecretStoreEntryForConfigRef({
+    baseName: "OPENCLAW_GATEWAY_TOKEN",
+    value: params.token,
+    updatedBy: "doctor",
+    database,
+    assertCurrent: params.assertCurrent,
+  });
+  return { ref: { source: "store", provider, id }, reused: false, backupPath };
 }
 
 export async function resolveGatewayAuthTokenForService(
   cfg: OpenClawConfig,
   env: NodeJS.ProcessEnv,
+  options: { allowExecSecretRefs?: boolean } = {},
 ): Promise<{ token?: string; unavailableReason?: string }> {
-  const { ref } = resolveSecretInputRef({
+  const tokenRef = resolveSecretInputRef({
     value: cfg.gateway?.auth?.token,
     defaults: cfg.secrets?.defaults,
+  }).ref;
+  if (tokenRef?.source === "exec" && options.allowExecSecretRefs !== true) {
+    return {
+      unavailableReason:
+        "gateway.auth.token SecretRef is configured but unavailable because exec SecretRef resolution is disabled.",
+    };
+  }
+  const resolved = await resolveGatewayAuthToken({
+    cfg,
+    env,
+    unresolvedReasonStyle: "detailed",
   });
-  const configToken =
-    ref || typeof cfg.gateway?.auth?.token !== "string"
-      ? undefined
-      : cfg.gateway.auth.token.trim() || undefined;
-  if (configToken) {
-    return { token: configToken };
+  if (resolved.token) {
+    return { token: resolved.token };
   }
-  if (ref) {
-    try {
-      const resolved = await resolveSecretRefValues([ref], {
-        config: cfg,
-        env,
-      });
-      const value = resolved.get(secretRefKey(ref));
-      if (typeof value === "string" && value.trim().length > 0) {
-        return { token: value.trim() };
-      }
-      const envToken = readGatewayTokenEnv(env);
-      if (envToken) {
-        return { token: envToken };
-      }
-      return { unavailableReason: "gateway.auth.token SecretRef resolved to an empty value." };
-    } catch (err) {
-      const envToken = readGatewayTokenEnv(env);
-      if (envToken) {
-        return { token: envToken };
-      }
-      return {
-        unavailableReason: `gateway.auth.token SecretRef is configured but unresolved (${String(err)}).`,
-      };
-    }
+  if (!resolved.secretRefConfigured) {
+    return {};
   }
-  return { token: readGatewayTokenEnv(env) };
+  if (resolved.unresolvedRefReason?.includes("resolved to an empty value")) {
+    return { unavailableReason: resolved.unresolvedRefReason };
+  }
+  return {
+    unavailableReason: `gateway.auth.token SecretRef is configured but unresolved (${resolved.unresolvedRefReason ?? "unknown reason"}).`,
+  };
 }
